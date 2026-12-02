@@ -14,16 +14,16 @@ Two MBots explore an unknown maze with a coordinator on a laptop. Each robot run
 
 Robot-local topics below are relative to `/robot1` or `/robot2`.
 
-| Topic | Producer → consumer | Data |
-| --- | --- | --- |
-| `scan` | LiDAR → SLAM | `LaserScan` |
-| `odom` | Odometry → localization and control | `Odometry` |
-| `map` | SLAM → map manager and local navigation | `OccupancyGrid` |
-| `goal_pose` | Coordinator → local navigation | `PoseStamped` in the robot's map frame |
-| `waypoints` | Local navigation → controller | `Path` |
-| `cmd_vel` | Controller → motor software | `Twist` |
-| `goal_status` | Local navigation → coordinator | `String` carrying a goal ID and reached, blocked, or canceled status |
-| `/shared_map` | Map manager → coordinator and RViz | `OccupancyGrid` in the shared frame |
+| Topic         | Producer → consumer                     | Data                                                                 |
+| ------------- | --------------------------------------- | -------------------------------------------------------------------- |
+| `scan`        | LiDAR → SLAM                            | `LaserScan`                                                          |
+| `odom`        | Odometry → localization and control     | `Odometry`                                                           |
+| `map`         | SLAM → map manager and local navigation | `OccupancyGrid`                                                      |
+| `goal_pose`   | Coordinator → local navigation          | `PoseStamped` in the robot's map frame                               |
+| `waypoints`   | Local navigation → controller           | `Path`                                                               |
+| `cmd_vel`     | Controller → motor software             | `Twist`                                                              |
+| `goal_status` | Local navigation → coordinator          | `String` carrying a goal ID and reached, blocked, or canceled status |
+| `/shared_map` | Map manager → coordinator and RViz      | `OccupancyGrid` in the shared frame                                  |
 
 The scaffold proposes using the goal pose's header stamp as a per-robot correlation ID. Navigation should echo it in status reports so a late cancellation cannot release a newer reservation. Goal message handling and local planning belong in `cooperative_exploration/cooperative_exploration/navigation.py`. Waypoint following belongs in `cooperative_exploration/cooperative_exploration/robot_controller.py`.
 
@@ -50,10 +50,10 @@ ros2 launch cooperative_exploration explore.launch.py \
 
 ## Experiments
 
-| Condition | Active robots | Help |
-| --- | --- | --- |
-| Single-MBot closest frontier | `robot1` | Off |
-| Two-MBot closest frontier | `robot1,robot2` | Off |
-| Two-MBot closest frontier with help | `robot1,robot2` | On |
+| Condition                           | Active robots   | Help |
+| ----------------------------------- | --------------- | ---- |
+| Single-MBot closest frontier        | `robot1`        | Off  |
+| Two-MBot closest frontier           | `robot1,robot2` | Off  |
+| Two-MBot closest frontier with help | `robot1,robot2` | On   |
 
 Use the same maze, measured starting poses, reference grid, and coverage target. In `cooperative_exploration/cooperative_exploration/metrics.py`, capture elapsed time and summed robot distance at the first crossing of that target. Compare the fused map's free and occupied labels against the reference and track unknown cells separately. Save individual and fused maps, shared-frame trajectories, and CSV measurements for the runner and analysis scaffolds in `experiments/`.
