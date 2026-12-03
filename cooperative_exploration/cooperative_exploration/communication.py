@@ -17,63 +17,67 @@ class GoalStatus(str, Enum):
 class RobotCommunication(Node):
     def __init__(self):
         super().__init__('robot_communication')
-
-        # TODO: Create robot status subscribers.
-        self.subs_status = {}
-        # TODO: Create status publisher.
-        self.pubs_status = {}
-        # TODO: Initialize communication timestamps.
+        param = self.declare_parameter('active_robots', ['robot1', 'robot2'])
+        self.active_robots = param.value
+        self.started_at = self.get_clock().now().to_msg()
         self.broadcast_timestamps = {}
-        #Initialize robot status dictionary
         self.robot_status = {}
+        self.pubs_status = {}
+        self.subs_status = {}
+        for robot_id in self.active_robots:
+            topic = f'/{robot_id}/goal_status'
+            self.subs_status[robot_id] = self.create_subscription(
+                String, topic, self.get_status, 10
+            )
+            self.pubs_status[robot_id] = self.create_publisher(String, topic, 10)
 
     def publish_status(self, robot_id: str, status: dict) -> None:
         """Publish a robot's current status."""
-
-        #Serialize status into JSON.
-        msg = String()
-        msg.data = json.dumps(status)
-
-        #Publish String message.
-        publisher = self.pubs_status.get(robot_id) # find publisher for this robot
+        publisher = self.pubs_status.get(robot_id)
         if publisher is None:
             return
+
+        msg = String()
+        msg.data = json.dumps({**status, 'robot_id': robot_id})
         publisher.publish(msg)
 
     def get_status(self, msg: String) -> None:
         """Receive another robot's status."""
-        if not self.validate_message(msg.data): # bail if the message is not valid
+        status = self._parse_status(msg.data)
+        if status is None:
             return
-        #Decode JSON message.
-        status = json.loads(msg.data)
-        # Get Robot ID for message
-        robot_id = status.get("robot_id")
-        if robot_id is None:
+        robot_id = status['robot_id']
+        if robot_id not in self.active_robots:
             return
-        # Update stored robot status.
         self.robot_status[robot_id] = status
-        self.record_timestamp(robot_id) # record timestamp for this robot
+        self.record_timestamp(robot_id)
 
     def validate_message(self, message: str) -> bool:
         """Validate incoming communication data."""
-        #Decode JSON message.
+        return self._parse_status(message) is not None
+
+    @staticmethod
+    def _parse_status(message: str):
         try:
             data = json.loads(message)
         except json.JSONDecodeError:
-            return False
+            return None
 
-        # Check goal correlation ID and reached, blocked or canceled status.
-        robot_id =data.get("robot_id")
-        goal_id =data.get("goal_id")
-        status = data.get("status")
+        if not isinstance(data, dict):
+            return None
 
-        if not robot_id or not goal_id or not status:
-            return False
+        robot_id = data.get('robot_id')
+        goal_id = data.get('goal_id')
+        if not isinstance(robot_id, str) or not robot_id.strip():
+            return None
+        if not isinstance(goal_id, str) or not goal_id.strip():
+            return None
+        if data.get('status') not in (
+            GoalStatus.REACHED, GoalStatus.BLOCKED, GoalStatus.CANCELED
+        ):
+            return None
 
-        if status not in (GoalStatus.REACHED, GoalStatus.BLOCKED, GoalStatus.CANCELED):
-            return False
-
-        return True
+        return data
 
     def record_timestamp(self, robot_id: str) -> None:
         """Record the latest communication time."""
@@ -89,18 +93,19 @@ class RobotCommunication(Node):
         return delay
 
     def detect_connection_loss(self, timeout: float) -> List[str]:
-        """Identify robots that have stopped communicating."""
-        # Compare last received timestamps.
-        passed_time = self.get_clock().now().nanoseconds * 1e-9
-        mia_robots = []
+        """Report goal-status inactivity, measured from startup or the last message.
 
-        for robot_id, last_time in self.broadcast_timestamps.items():
-            last_time = last_time.sec + last_time.nanosec * 1e-9
-
-            if (passed_time - last_time) > timeout:
-                mia_robots.append(robot_id)
-
-        return mia_robots
+        Goal status is event-driven. Detecting a disconnect requires a heartbeat
+        or another periodic signal.
+        """
+        now = self.get_clock().now().nanoseconds
+        inactive_robots = []
+        for robot_id in self.active_robots:
+            last_time = self.broadcast_timestamps.get(robot_id, self.started_at)
+            last_seen_ns = last_time.sec * 1_000_000_000 + last_time.nanosec
+            if (now - last_seen_ns) * 1e-9 > timeout:
+                inactive_robots.append(robot_id)
+        return inactive_robots
 
 def main(args=None):
     rclpy.init(args=args)

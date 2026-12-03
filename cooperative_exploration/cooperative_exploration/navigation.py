@@ -1,36 +1,195 @@
 """Robot-local navigation from an assigned goal to controller waypoints."""
 
+import json
+from heapq import heappop, heappush
+from math import atan2, cos, floor, hypot, sin
+
 import rclpy
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import OccupancyGrid, Path
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.time import Time
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformException, TransformListener
 
 from .communication import GoalStatus
+
+
+def _find_cells(grid, start, target):
+    """Find a four-connected A* route through known free cells."""
+    width = grid.info.width
+    height = grid.info.height
+
+    def is_free(cell):
+        x, y = cell
+        return 0 <= x < width and 0 <= y < height and 0 <= grid.data[y * width + x] < 50
+
+    if not is_free(start) or not is_free(target):
+        return []
+
+    frontier = [(0, 0, start)]
+    costs = {start: 0}
+    parents = {start: None}
+
+    while frontier:
+        _, cost, cell = heappop(frontier)
+        if cost != costs[cell]:
+            continue
+        if cell == target:
+            route = []
+            while cell is not None:
+                route.append(cell)
+                cell = parents[cell]
+            return route[::-1]
+
+        x, y = cell
+        for neighbor in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            next_cost = cost + 1
+            if not is_free(neighbor) or next_cost >= costs.get(neighbor, float('inf')):
+                continue
+            costs[neighbor] = next_cost
+            parents[neighbor] = cell
+            distance_left = abs(neighbor[0] - target[0]) + abs(neighbor[1] - target[1])
+            heappush(frontier, (next_cost + distance_left, next_cost, neighbor))
+
+    return []
 
 
 class RobotNavigation(Node):
     def __init__(self):
         super().__init__('navigation')
-        # TODO: Subscribe to local SLAM map and goal_pose and obtain the local pose from TF.
-        # TODO: Publish waypoints and use controller progress or TF to report goal_status.
+
+        namespace = self.get_namespace().strip('/')
+        self.robot_id = self.declare_parameter('robot_id', namespace.split('/')[-1]).value
+        base_frame = f'{namespace}/base_link' if namespace else 'base_link'
+        self.base_frame = self.declare_parameter('base_frame', base_frame).value
+        self.goal_tolerance = self.declare_parameter('goal_tolerance', 0.10).value
+
+        self.grid = None
+        self.active_goal = None
+        self.active_goal_id = None
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        # Match the latched OccupancyGrid publisher in ROB330's SLAM node.
+        map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.map_subscription = self.create_subscription(
+            OccupancyGrid, 'map', self.receive_map, map_qos
+        )
+        self.goal_subscription = self.create_subscription(
+            PoseStamped, 'goal_pose', self.receive_goal, 10
+        )
+        self.path_publisher = self.create_publisher(Path, 'waypoints', 10)
+        self.status_publisher = self.create_publisher(String, 'goal_status', 10)
+        self.progress_timer = self.create_timer(0.1, self.check_progress)
 
     def receive_map(self, msg: OccupancyGrid) -> None:
-        """Update the local planning map."""
-        pass
+        """Cache a valid local planning map."""
+        info = msg.info
+        if (
+            msg.header.frame_id and info.resolution > 0
+            and info.width > 0 and info.height > 0
+            and len(msg.data) == info.width * info.height
+        ):
+            self.grid = msg
 
     def receive_goal(self, msg: PoseStamped) -> None:
-        """Handle a new exploration or return-home destination."""
-        # TODO: Use the pose header stamp as the goal ID and cancel any superseded plan.
-        pass
+        """Replace the active plan and correlate the outcome with the goal stamp."""
+        stamp = msg.header.stamp
+        goal_id = f'{stamp.sec}.{stamp.nanosec:09d}'
+
+        if goal_id == self.active_goal_id:
+            return
+        if self.active_goal_id is not None:
+            self.finish_goal(GoalStatus.CANCELED)
+
+        path = self.plan_waypoints(msg)
+        if not path.poses:
+            self.publish_goal_status(goal_id, GoalStatus.BLOCKED)
+            return
+
+        self.active_goal = msg
+        self.active_goal_id = goal_id
+        self.path_publisher.publish(path)
+
+    def lookup_position(self, frame_id: str):
+        """Look up the robot base position in the requested frame."""
+        try:
+            transform = self.tf_buffer.lookup_transform(frame_id, self.base_frame, Time())
+        except TransformException:
+            return None
+        return transform.transform.translation
 
     def plan_waypoints(self, goal: PoseStamped) -> Path:
-        """Plan a traversable path from the current pose to the local goal."""
-        # TODO: Use the local occupancy grid and report blocked if no route exists.
-        pass
+        """Plan a path in the local grid frame, or return an empty path."""
+        path = Path()
+        path.header = goal.header
+        grid = self.grid
+        if grid is None or goal.header.frame_id != grid.header.frame_id:
+            return path
+
+        start = self.lookup_position(grid.header.frame_id)
+        if start is None:
+            return path
+
+        resolution = grid.info.resolution
+        origin = grid.info.origin.position
+        q = grid.info.origin.orientation
+        yaw = atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y**2 + q.z**2))
+        c, s = cos(yaw), sin(yaw)
+
+        def to_cell(position):
+            dx, dy = position.x - origin.x, position.y - origin.y
+            return floor((c * dx + s * dy) / resolution), floor((-s * dx + c * dy) / resolution)
+
+        route = _find_cells(grid, to_cell(start), to_cell(goal.pose.position))
+        if not route:
+            return path
+
+        # Use cell centers to keep each segment aligned with the grid.
+        for col, row in route:
+            waypoint = PoseStamped()
+            waypoint.header = path.header
+            x = (col + 0.5) * resolution
+            y = (row + 0.5) * resolution
+            waypoint.pose.position.x = origin.x + c * x - s * y
+            waypoint.pose.position.y = origin.y + s * x + c * y
+            waypoint.pose.position.z = origin.z
+            waypoint.pose.orientation.w = 1.0
+            path.poses.append(waypoint)
+        path.poses.append(goal)
+        return path
+
+    def check_progress(self) -> None:
+        """Report completion when the robot is within the goal tolerance."""
+        if self.active_goal is None:
+            return
+        position = self.lookup_position(self.active_goal.header.frame_id)
+        if position is None:
+            return
+        target = self.active_goal.pose.position
+        if hypot(target.x - position.x, target.y - position.y) <= self.goal_tolerance:
+            self.finish_goal(GoalStatus.REACHED)
+
+    def finish_goal(self, status: GoalStatus) -> None:
+        """Clear the controller path and report the active goal's final status."""
+        path = Path()
+        path.header = self.active_goal.header
+        self.path_publisher.publish(path)
+        self.publish_goal_status(self.active_goal_id, status)
+        self.active_goal = None
+        self.active_goal_id = None
 
     def publish_goal_status(self, goal_id: str, status: GoalStatus) -> None:
         """Report the outcome to the coordinator with its goal correlation ID."""
-        pass
+        msg = String()
+        msg.data = json.dumps({
+            'robot_id': self.robot_id,
+            'goal_id': goal_id,
+            'status': status.value,
+        })
+        self.status_publisher.publish(msg)
 
 
 def main(args=None):
@@ -41,4 +200,4 @@ def main(args=None):
         rclpy.spin(node)
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
