@@ -1,6 +1,7 @@
 """Identify unexplored boundaries in an occupancy grid."""
 
 from typing import List, Tuple
+from collections import deque
 
 from nav_msgs.msg import OccupancyGrid
 
@@ -60,16 +61,37 @@ class FrontierDetector:
         self, grid: OccupancyGrid
     ) -> List[Frontier]:
         """Identify all frontier cells in the occupancy grid."""
-        # TODO: Iterate through grid.
-        # TODO: Collect frontier cells.
-        pass
+        frontiers = []
+        for y in range(grid.info.height):
+            for x in range(grid.info.width):
+                if self.is_frontier(grid, x, y):
+                    frontiers.append((x, y))
+        return frontiers
+    
 
     def group_frontiers(
         self, frontiers: List[Frontier]
     ) -> List[List[Frontier]]:
         """Group neighboring frontier cells into regions."""
-        # TODO: Group connected frontier cells.
-        pass
+        unvisited_cells = set(frontiers)
+        groups = []
+        while unvisited_cells:
+            # Start a new group with a cell that isnt grouped yet
+            start = unvisited_cells.pop()
+            group = []
+            queue = deque([start])
+            while queue:
+                x, y = queue.popleft()
+                group.append((x, y))
+                # Go through cells that share an edge and add them to group
+                neighbors = ((x + 1, y), (x, y + 1), (x - 1, y), (x, y - 1))
+                for neighbor in neighbors:
+                    if neighbor in unvisited_cells:
+                        # Indicate when a cell has been added to a group
+                        unvisited_cells.remove(neighbor)
+                        queue.append(neighbor)
+            groups.append(group)
+        return groups
 
     def calculate_centers(
         self, groups: List[List[Frontier]]
