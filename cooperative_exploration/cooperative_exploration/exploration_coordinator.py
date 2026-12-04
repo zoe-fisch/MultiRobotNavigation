@@ -19,7 +19,7 @@ from .communication import GoalStatus
 from .frontier_detection import FrontierDetector
 from .metrics import MetricsCollector
 from .navigation import footprint_check
-from .route_planning import estimate_route
+from .route_planning import estimate_route, estimate_routes
 from .task_allocator import FrontierGoal, RouteEstimate, TaskAllocator
 
 class ExplorationCoordinator(Node):
@@ -348,18 +348,13 @@ class ExplorationCoordinator(Node):
         robot_goal_routes = {}
 
         for robot_id, robot_pose in robot_poses.items():
-            for goal in goals:
-                if not self.can_retry(robot_id, goal.frontier_id):
-                    continue
-                route = estimate_route(
-                    self.shared_map,
-                    robot_pose,
-                    goal,
-                    self.nominal_speed_mps,
-                    robot_radius_m=self.robot_radius_m,
-                )
-                if route is not None:
-                    robot_goal_routes[(robot_id, goal.frontier_id)] = route
+            candidates = [goal for goal in goals if self.can_retry(robot_id, goal.frontier_id)]
+            routes = estimate_routes(
+                self.shared_map, robot_pose, candidates, self.nominal_speed_mps,
+                robot_radius_m=self.robot_radius_m,
+            )
+            for frontier_id, route in routes.items():
+                robot_goal_routes[(robot_id, frontier_id)] = route
 
         for key in list(self.route_estimates):
             if key[0] in robot_ids:
