@@ -16,14 +16,18 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from .communication import GoalStatus
 
 
-def _find_cells(grid, start, target):
+def _find_cells(grid, start, target, *, has_clearance=None):
     """Find a four-connected A* route through known free cells."""
     width = grid.info.width
     height = grid.info.height
 
     def is_free(cell):
         x, y = cell
-        return 0 <= x < width and 0 <= y < height and 0 <= grid.data[y * width + x] < 50
+        if not (0 <= x < width and 0 <= y < height):
+            return False
+        if not 0 <= grid.data[y * width + x] < 50:
+            return False
+        return has_clearance is None or has_clearance(cell)
 
     if not is_free(start) or not is_free(target):
         return []

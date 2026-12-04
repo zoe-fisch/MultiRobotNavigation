@@ -72,9 +72,7 @@ class RobotCommunication(Node):
             return None
         if not isinstance(goal_id, str) or not goal_id.strip():
             return None
-        if data.get('status') not in (
-            GoalStatus.REACHED, GoalStatus.BLOCKED, GoalStatus.CANCELED
-        ):
+        if data.get('status') not in (GoalStatus.REACHED, GoalStatus.BLOCKED, GoalStatus.CANCELED):
             return None
 
         return data
