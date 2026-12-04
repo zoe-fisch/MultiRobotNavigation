@@ -42,6 +42,7 @@ class ExplorationCoordinator(Node):
         self.shared_frame = self.declare_parameter(
             'shared_frame', 'shared_map'
         ).value
+        self.pose_timeout_s = self.declare_parameter('pose_timeout_s', 0.0).value
         self.help_enabled = self.declare_parameter(
             'help_enabled', False
         ).value
@@ -95,6 +96,7 @@ class ExplorationCoordinator(Node):
         self.reference_subscription = self.create_subscription(
             OccupancyGrid, '/reference_map', self.receive_reference_map, map_qos
         )
+        self.cancel_pubs = {}
         self.goal_pubs = {}  # Dictionary to store goal publishers for each robot(#Communicaiton)
 
         for robot_id in self.active_robots:
@@ -134,6 +136,7 @@ class ExplorationCoordinator(Node):
             self.goal_pubs[robot_id] = self.create_publisher(
                 PoseStamped, f'/{robot_id}/goal_pose', 10
             )
+            self.cancel_pubs[robot_id] = self.create_publisher(String, f'/{robot_id}/cancel_goal', 10)
             setattr(self, f'{robot_id}_base_frame', base_frame)
             setattr(self, f'{robot_id}_map_frame', map_frame)
 
@@ -186,6 +189,11 @@ class ExplorationCoordinator(Node):
             )
         except TransformException:
             return None
+
+        if self.pose_timeout_s > 0:
+            age_ns = self.get_clock().now().nanoseconds - Time.from_msg(transform.header.stamp).nanoseconds
+            if age_ns > self.pose_timeout_s * 1e9:
+                return None
 
         # Store the robot's position and orientation in a PoseStamped message.
         pose = PoseStamped()
@@ -505,6 +513,9 @@ class ExplorationCoordinator(Node):
         valid_frontier_ids = {goal.frontier_id for goal in self.frontier_goals}
         for robot_id, frontier_id in list(self.active_goals.items()):
             if frontier_id is not None and frontier_id not in valid_frontier_ids:
+                correlation = self.goal_correlations.get(robot_id)
+                if correlation is not None:
+                    self.cancel_pubs[robot_id].publish(String(data=correlation[0]))
                 self.task_allocator.release_reservation(robot_id, frontier_id)
                 self.active_goals[robot_id] = None
                 self.goal_correlations.pop(robot_id, None)

@@ -2,6 +2,7 @@
 
 import json
 from heapq import heappop, heappush
+from time import monotonic
 from math import atan2, ceil, cos, floor, hypot, sin
 
 import rclpy
@@ -10,7 +11,7 @@ from nav_msgs.msg import OccupancyGrid, Path
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
-from std_msgs.msg import String
+from std_msgs.msg import Empty, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .communication import GoalStatus
@@ -98,6 +99,8 @@ class RobotNavigation(Node):
         base_frame = f'{namespace}/base_link' if namespace else 'base_link'
         self.base_frame = self.declare_parameter('base_frame', base_frame).value
         self.robot_radius_m = self.declare_parameter('robot_radius_m', 0.10).value
+        self.progress_timeout = self.declare_parameter('progress_timeout', 0.0).value
+        self.last_progress = None
         self.goal_tolerance = self.declare_parameter('goal_tolerance', 0.10).value
 
         self.grid = None
@@ -113,6 +116,9 @@ class RobotNavigation(Node):
         )
         self.goal_subscription = self.create_subscription(
             PoseStamped, 'goal_pose', self.receive_goal, 10
+        )
+        self.cancel_subscription = self.create_subscription(
+            Empty, 'cancel_goal', self.cancel_goal, 10
         )
         self.path_publisher = self.create_publisher(Path, 'waypoints', 10)
         self.status_publisher = self.create_publisher(String, 'goal_status', 10)
@@ -145,7 +151,12 @@ class RobotNavigation(Node):
 
         self.active_goal = msg
         self.active_goal_id = goal_id
+        self.last_progress = None
         self.path_publisher.publish(path)
+
+    def cancel_goal(self, _message: Empty) -> None:
+        if self.active_goal is not None:
+            self.finish_goal(GoalStatus.CANCELED)
 
     def lookup_position(self, frame_id: str):
         """Look up the robot base position in the requested frame."""
@@ -209,6 +220,15 @@ class RobotNavigation(Node):
         target = self.active_goal.pose.position
         if hypot(target.x - position.x, target.y - position.y) <= self.goal_tolerance:
             self.finish_goal(GoalStatus.REACHED)
+            return
+        if self.progress_timeout > 0:
+            now = monotonic()
+            if self.last_progress is None or hypot(
+                position.x - self.last_progress[0], position.y - self.last_progress[1]
+            ) >= 0.025:
+                self.last_progress = (position.x, position.y, now)
+            elif now - self.last_progress[2] >= self.progress_timeout:
+                self.finish_goal(GoalStatus.BLOCKED)
 
     def finish_goal(self, status: GoalStatus) -> None:
         """Clear the controller path and report the active goal's final status."""

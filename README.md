@@ -95,6 +95,26 @@ ros2 run cooperative_exploration mbot_map_sender --ros-args -p robot_id:=robot2
 
 On MBot 1, check `/robot1/pose`, `/robot2/pose`, and `/shared_map`. The receiver publishes pose transforms and maps. This launch provides no route planning or motor command path.
 
+### Autonomous Omni exploration over SSH
+
+Use the same LiDAR, local SLAM, and SSH tunnels as for read-only fusion. Stop the observation launch, the read-only sender, teleoperation, and any standalone navigation or controller nodes before starting the coordinated run. Keep local LiDAR and SLAM running.
+
+On MBot 1, launch the coordinator, map fusion, and MBot 1's local stack. Replace the example values with the two local map origins measured in the shared coordinate frame, as `x,y,yaw` in meters and radians. If each local SLAM starts with the robot at its local origin, these are the measured starting poses of the robots. Take measurements before enabling motion.
+
+```sh
+ros2 launch cooperative_exploration omni_coordinated.launch.py \
+  robot1_start_pose:=0.0,0.0,0.0 robot2_start_pose:=1.5,0.0,0.0
+```
+
+On MBot 2, in the shell opened with the reverse SSH tunnel:
+
+```sh
+source ~/mbot_ros2_ws/install/setup.bash
+ros2 launch cooperative_exploration omni_robot.launch.py robot_id:=robot2
+```
+
+The launch defaults to disabled motion. With both robots in a clear area, the measured poses set, and both operators ready to stop the run, restart the two launches with `motion_enabled:=true` on **both** Pis. The coordinator on MBot 1 assigns goals and receives feedback on `/robot1/goal_status` and `/robot2/goal_status`. A stalled navigation goal reports `blocked`. Stop either launch with Ctrl+C to end the run. The relay requests zero velocity if communication or sensor input goes stale. Keep each robot's power switch accessible during the first hardware run.
+
 ## Experiments
 
 | Condition | Active robots | Help |
