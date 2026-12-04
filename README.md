@@ -64,6 +64,37 @@ ROS_DOMAIN_ID=0 ros2 launch cooperative_exploration explore.launch.py \
 
 The SSH option starts `mbot_bringup` on each Pi. The micro-ROS agent and controller firmware must already be running in the matching raw hardware domain. The bridge uses `<robot>/base_footprint` for the ROB330 base. Test one robot first with `active_robots:=robot1 hardware_domains:=41` and one SSH host.
 
+### Read-only Omni map fusion over SSH
+
+For course robots that use localhost-only ROS discovery, run the receiver and map manager on MBot 1. Leave the instructor's LiDAR and SLAM nodes running on both Pis. After building and sourcing the project on both Pis, run on MBot 1:
+
+```sh
+ros2 launch cooperative_exploration observe_mbots.launch.py
+```
+
+Set measured starting poses in the map manager's YAML before evaluating physical overlap. The default poses share the same origin.
+
+From the laptop, open one SSH tunnel to MBot 1:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18432:127.0.0.1:18432 mbot@67.194.46.107
+```
+
+Leave it open. In another laptop terminal, open an SSH session to MBot 2 with a reverse tunnel:
+
+```sh
+ssh -o ExitOnForwardFailure=yes -R 127.0.0.1:18432:127.0.0.1:18432 mbot@67.194.42.177
+```
+
+In that MBot 2 shell, source the built workspace and start the sender:
+
+```sh
+source ~/mbot_ros2_ws/install/setup.bash
+ros2 run cooperative_exploration mbot_map_sender --ros-args -p robot_id:=robot2
+```
+
+On MBot 1, check `/robot1/pose`, `/robot2/pose`, and `/shared_map`. The receiver publishes pose transforms and maps. This launch provides no route planning or motor command path.
+
 ## Experiments
 
 | Condition | Active robots | Help |
