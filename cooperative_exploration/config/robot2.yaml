@@ -5,8 +5,3 @@
     angular_speed: 0.5
     waypoints_topic: waypoints
     velocity_topic: cmd_vel
-
-/robot2/sensor_processor:
-  ros__parameters:
-    sensor_topic: /ultrasonic
-    obstacle_threshold: 0.25
