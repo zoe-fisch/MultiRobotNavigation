@@ -18,8 +18,12 @@
   <depend>nav_msgs</depend>
   <exec_depend>std_msgs</exec_depend>
   <depend>tf2_ros</depend>
+  <exec_depend>tf2_msgs</exec_depend>
+  <exec_depend>tf2_geometry_msgs</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>lifecycle_msgs</exec_depend>
+  <exec_depend>slam_toolbox</exec_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

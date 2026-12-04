@@ -2,7 +2,7 @@
 
 import json
 from heapq import heappop, heappush
-from math import atan2, cos, floor, hypot, sin
+from math import atan2, ceil, cos, floor, hypot, sin
 
 import rclpy
 from geometry_msgs.msg import PoseStamped
@@ -14,6 +14,35 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .communication import GoalStatus
+
+
+def footprint_check(grid, robot_radius_m):
+    """Build a check for clearance around a cell center."""
+    # Compare the radius to the nearest edge of each neighboring cell
+    info = grid.info
+    resolution = info.resolution
+    offsets = []
+    if robot_radius_m > 0:
+        radius_cells = ceil(robot_radius_m / resolution + 0.5)
+        for dy in range(-radius_cells, radius_cells + 1):
+            for dx in range(-radius_cells, radius_cells + 1):
+                gap_x = max(abs(dx) - 0.5, 0) * resolution
+                gap_y = max(abs(dy) - 0.5, 0) * resolution
+                if hypot(gap_x, gap_y) <= robot_radius_m:
+                    offsets.append((dx, dy))
+
+    def has_clearance(cell):
+        # Treat unknown cells and space outside the map as blocked
+        for dx, dy in offsets:
+            x = cell[0] + dx
+            y = cell[1] + dy
+            if not (0 <= x < info.width and 0 <= y < info.height):
+                return False
+            if not 0 <= grid.data[y * info.width + x] < 50:
+                return False
+        return True
+
+    return has_clearance
 
 
 def _find_cells(grid, start, target, *, has_clearance=None):
@@ -68,6 +97,7 @@ class RobotNavigation(Node):
         self.robot_id = self.declare_parameter('robot_id', namespace.split('/')[-1]).value
         base_frame = f'{namespace}/base_link' if namespace else 'base_link'
         self.base_frame = self.declare_parameter('base_frame', base_frame).value
+        self.robot_radius_m = self.declare_parameter('robot_radius_m', 0.10).value
         self.goal_tolerance = self.declare_parameter('goal_tolerance', 0.10).value
 
         self.grid = None
@@ -147,7 +177,11 @@ class RobotNavigation(Node):
             dx, dy = position.x - origin.x, position.y - origin.y
             return floor((c * dx + s * dy) / resolution), floor((-s * dx + c * dy) / resolution)
 
-        route = _find_cells(grid, to_cell(start), to_cell(goal.pose.position))
+        if not 0 <= self.robot_radius_m < min(grid.info.width, grid.info.height) * resolution / 2:
+            return path
+
+        route = _find_cells(grid, to_cell(start), to_cell(goal.pose.position),
+                            has_clearance=footprint_check(grid, self.robot_radius_m))
         if not route:
             return path
 

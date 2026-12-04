@@ -23,9 +23,10 @@ function(install_python_node executable python_module)
 endfunction()
 
 install_python_node(robot_controller robot_controller)
+install_python_node(simulated_maze simulated_maze)
+install_python_node(mbot_bridge mbot_bridge)
 install_python_node(navigation navigation)
 install_python_node(explorer exploration_coordinator)
-install_python_node(sensor_processing sensor_processing)
 install_python_node(robot_communication communication)
 install_python_node(exploration_coordinator exploration_coordinator)
 

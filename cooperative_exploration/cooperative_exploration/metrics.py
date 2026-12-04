@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from math import atan2, cos, floor, hypot, sin
 from pathlib import Path
 from time import monotonic
@@ -129,6 +130,7 @@ class MetricsCollector:
                 mapped_cells, known_reference_cells
             ),
             "label_accuracy_percent": self.calculate_coverage(matching_cells, mapped_cells),
+            "known_reference_cells": known_reference_cells,
             "unmapped_cells": unmapped_cells,
             "disagreeing_cells": disagreeing_cells,
         }
@@ -142,6 +144,23 @@ class MetricsCollector:
     def get_elapsed_time(self) -> float:
         """Return elapsed experiment time in seconds."""
         return monotonic() - self.start_time
+
+    def save_map(self, name: str, grid: OccupancyGrid) -> None:
+        """Save a grid with enough geometry to plot it in its own frame."""
+        x, y, c, s = _grid_transform(grid)
+        data = {
+            'frame_id': grid.header.frame_id,
+            'width': grid.info.width,
+            'height': grid.info.height,
+            'resolution': grid.info.resolution,
+            'origin': [x, y, atan2(s, c)],
+            'data': list(grid.data),
+        }
+        (self.output_directory / f'{name}.json').write_text(json.dumps(data) + '\n')
+
+    def save_map_accuracy(self, shared_map: OccupancyGrid, reference_map: OccupancyGrid) -> None:
+        metrics = self.compare_reference_map(shared_map, reference_map)
+        (self.output_directory / 'map_accuracy.json').write_text(json.dumps(metrics, indent=2) + '\n')
 
     def save_results(self, filename: str) -> None:
         """Write coverage, distance totals, poses, and the target result to CSV."""

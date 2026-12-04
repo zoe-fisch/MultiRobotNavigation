@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from math import atan2, ceil, cos, floor, hypot, isfinite, sin
+from math import atan2, cos, floor, hypot, isfinite, sin
 
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import OccupancyGrid
 
-from .navigation import _find_cells
+from .navigation import _find_cells, footprint_check
 from .task_allocator import FrontierGoal, RouteEstimate
 
 
@@ -22,6 +22,7 @@ def estimate_route(grid: OccupancyGrid, robot_pose: PoseStamped, goal: FrontierG
         or robot_pose.header.frame_id != grid.header.frame_id
         or not isfinite(nominal_speed_mps) or nominal_speed_mps <= 0
         or not isfinite(robot_radius_m) or robot_radius_m < 0
+        or robot_radius_m >= min(info.width, info.height) * resolution / 2
     ):
         return None
 
@@ -46,31 +47,7 @@ def estimate_route(grid: OccupancyGrid, robot_pose: PoseStamped, goal: FrontierG
     start_cell = floor(start_x / resolution), floor(start_y / resolution)
     goal_cell = floor(goal_x / resolution), floor(goal_y / resolution)
 
-    # Compare the radius to the nearest edge of each neighboring cell
-    offsets = []
-    if robot_radius_m > 0:
-        if robot_radius_m >= min(info.width, info.height) * resolution / 2:
-            return None
-        radius_cells = ceil(robot_radius_m / resolution + 0.5)
-        for dy in range(-radius_cells, radius_cells + 1):
-            for dx in range(-radius_cells, radius_cells + 1):
-                gap_x = max(abs(dx) - 0.5, 0) * resolution
-                gap_y = max(abs(dy) - 0.5, 0) * resolution
-                if hypot(gap_x, gap_y) <= robot_radius_m:
-                    offsets.append((dx, dy))
-
-    def has_clearance(cell):
-        # Treat unknown cells and space outside the map as blocked
-        for dx, dy in offsets:
-            x = cell[0] + dx
-            y = cell[1] + dy
-            if not (0 <= x < info.width and 0 <= y < info.height):
-                return False
-            if not 0 <= grid.data[y * info.width + x] < 50:
-                return False
-        return True
-
-    route = _find_cells(grid, start_cell, goal_cell, has_clearance=has_clearance)
+    route = _find_cells(grid, start_cell, goal_cell, has_clearance=footprint_check(grid, robot_radius_m))
     if not route:
         return None
 

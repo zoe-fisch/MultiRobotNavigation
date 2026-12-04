@@ -1,10 +1,13 @@
 """Identify unexplored boundaries in an occupancy grid."""
 
-from typing import List, Tuple
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, List, Tuple
 from collections import deque
 from math import atan2, ceil, cos, hypot, sin
 
-from nav_msgs.msg import OccupancyGrid
+if TYPE_CHECKING:
+    from nav_msgs.msg import OccupancyGrid
 
 
 Frontier = Tuple[int, int]
@@ -187,6 +190,7 @@ def main(args=None):
     """Publish representative frontier poses for each shared map."""
     import rclpy
     from geometry_msgs.msg import Pose, PoseArray
+    from nav_msgs.msg import OccupancyGrid
 
     rclpy.init(args=args)
     node = rclpy.create_node("frontier_detector")

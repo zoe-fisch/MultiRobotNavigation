@@ -38,15 +38,31 @@ colcon build --packages-up-to cooperative_exploration
 source install/setup.bash
 ```
 
-Connect both MBots and the laptop to the same Wi-Fi and set the same `ROS_DOMAIN_ID`. Bring up each robot's LiDAR, odometry, SLAM, navigation, and controller under its own namespace. Fill in the measured starting poses and TF frame names in `cooperative_exploration/config/exploration.yaml`. In RViz, set the fixed frame to the shared frame and check that the two base poses and overlapping walls align.
+### Built-in demo
 
-The laptop launch starts the C++ map manager scaffold and the Python coordinator. The map manager contains TODOs for subscriptions, static transforms, grid fusion, and publishing `/shared_map`. Once those steps are implemented, check the fused grid in RViz with a valid map from every active robot.
+Run the two simulated robots, navigation, controllers, map fusion, and coordinator together:
 
 ```sh
-ros2 launch cooperative_exploration explore.launch.py \
-  params_file:=/absolute/path/to/cooperative_exploration/config/exploration.yaml \
-  active_robots:=robot1,robot2 help_enabled:=false
+ros2 launch cooperative_exploration two_robot_simulation.launch.py
 ```
+
+The demo provides odometry and local occupancy maps from a built-in 4 × 4 m maze. It uses a 0.10 m robot radius and an estimated 14 m² of traversable area. Override `robot_radius_m` or `estimated_maze_area_m2` on the launch command to change these assumptions. Coverage and trajectory data are saved to `results/data/exploration.csv` on shutdown.
+
+### Physical MBots
+
+Install the package dependencies with `rosdep install --from-paths src --ignore-src -r -y` from your ROS workspace. Keep the standard ROB330 `mbot_ros2_ws` installed on each Pi. The project launch starts SLAM Toolbox, navigation, control, map fusion, and coordination on the laptop. It bridges the hardware topics and rewrites the MBot's TF frame IDs.
+
+1. Set the hardware drivers and the Pico's micro-ROS connection to a separate ROS domain per robot. The defaults are `41` for robot1 and `42` for robot2. How the micro-ROS domain is set depends on the installed agent and firmware. Confirm each domain sees its own `/odom` publisher and exactly one subscriber on `/cmd_vel` before enabling motion. Keep the laptop exploration domain separate, such as `0`.
+2. Connect the laptop and Pi computers to the same Wi-Fi and synchronize their clocks. Set the robots' starting poses in `cooperative_exploration/config/exploration.yaml` or supply a YAML file with `params_file`. Keep the default namespaced map frames.
+3. Launch from the laptop, supplying SSH destinations in the same order as `active_robots`. SSH keys and known hosts should already be configured. Omit `robot_hosts` if the hardware bringup is already running.
+
+```sh
+ROS_DOMAIN_ID=0 ros2 launch cooperative_exploration explore.launch.py \
+  active_robots:=robot1,robot2 hardware_domains:=41,42 \
+  robot_hosts:=user@robot1-host,user@robot2-host
+```
+
+The SSH option starts `mbot_bringup` on each Pi. The micro-ROS agent and controller firmware must already be running in the matching raw hardware domain. The bridge uses `<robot>/base_footprint` for the ROB330 base. Test one robot first with `active_robots:=robot1 hardware_domains:=41` and one SSH host.
 
 ## Experiments
 
@@ -56,4 +72,19 @@ ros2 launch cooperative_exploration explore.launch.py \
 | Two-MBot closest frontier | `robot1,robot2` | Off |
 | Two-MBot closest frontier with help | `robot1,robot2` | On |
 
-Use the same maze, measured starting poses, reference grid, and coverage target. In `cooperative_exploration/cooperative_exploration/metrics.py`, capture elapsed time and summed robot distance at the first crossing of that target. Compare the fused map's free and occupied labels against the reference and track unknown cells separately. Save individual and fused maps, shared-frame trajectories, and CSV measurements for the runner and analysis scaffolds in `experiments/`.
+Run all three conditions in the built-in maze from the repository root after building and sourcing ROS:
+
+```sh
+python3 experiments/run_experiments.py --repetitions 5 --duration 180
+python3 experiments/analyze_results.py results/data/<batch-directory>
+```
+
+Use the batch path printed by the runner for the analysis command. Each trial starts with a fresh simulated maze and saves its settings, launch log, coverage and trajectory CSV, and the latest individual and fused maps. The simulator also supplies a reference grid for final map accuracy and trajectory overlays. The analyzer reports runs that miss the coverage target separately and saves charts and a summary CSV in the batch's `analysis/` directory.
+
+Coverage is estimated from the mapped free area divided by the configured traversable area. Keep `--estimated-maze-area-m2`, `--coverage-target`, and `--robot-radius-m` consistent when comparing runs. On physical robots, launch conditions manually so the robots can be reset between runs, use a separate `results_directory` for each run, and supply an aligned, transient-local `/reference_map` occupancy grid if you want map accuracy.
+
+The algorithm tests run without a live ROS graph:
+
+```sh
+python3 -m unittest discover -s test
+```

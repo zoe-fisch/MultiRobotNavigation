@@ -1,18 +1,24 @@
 """Coordinate frontier exploration and return-to-start from the laptop."""
 
 import json
-from math import atan2, cos, sin
+from copy import deepcopy
+from math import atan2, ceil, cos, hypot, sin
 
 import rclpy
-from geometry_msgs.msg import Pose, PoseStamped, Quaternion
+from geometry_msgs.msg import PoseStamped, Quaternion
 from nav_msgs.msg import OccupancyGrid
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
+from tf2_geometry_msgs import do_transform_pose_stamped
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .communication import GoalStatus
 from .frontier_detection import FrontierDetector
+from .metrics import MetricsCollector
+from .navigation import footprint_check
 from .route_planning import estimate_route
 from .task_allocator import FrontierGoal, RouteEstimate, TaskAllocator
 
@@ -22,7 +28,7 @@ class ExplorationCoordinator(Node):
 
         # Read active robots, measured starting poses, shared frame and help settings.
         robot_parameter = self.declare_parameter(
-            'active_robots', ['robot1', 'robot2']
+            'active_robots', 'robot1,robot2'
         ).value
         if isinstance(robot_parameter, str):
             self.active_robots = [
@@ -63,17 +69,32 @@ class ExplorationCoordinator(Node):
         self.frontier_goals = []  # List of detected frontier goals
         self.active_goals = {}  # Dictionary to store active goals for each robot
         self.route_estimates = {}  # Dictionary to store route estimates for each robot-goal pair
-        self.metrics = None  # MetricsCollector instance for performance metrics
+        self.estimated_maze_area_m2 = self.declare_parameter('estimated_maze_area_m2', 14.0).value
+        self.results_filename = self.declare_parameter('results_filename', 'exploration.csv').value
+        output_directory = self.declare_parameter('results_directory', 'results/data').value
+        coverage_target = self.declare_parameter('coverage_target', 90.0).value
+        self.metrics = MetricsCollector(output_directory, coverage_target)
+        self.reference_map = None
+        self.local_maps = {}
+        self.local_map_subscriptions = {}
         self.frontier_detector = FrontierDetector()
         self.goal_correlations = {}
         self.return_goals = set()
-        self.blocked_return_goals = set()
+        self.returning_home = False
+        self.home_robots = set()
+        self.blocked_goals = {}
+        self.last_goal_stamp_ns = -1
+        self.map_revision = 0
         self.frontier_id_counter = 0
         self.previous_frontiers = {}
 
         # Subscribe to /shared_map and each robot goal_status and create goal publishers.
         self.goal_status_subs = {} # Dictionary to store goal status subscribers for each robot(#Communicaiton)
-        self.subscriber = self.create_subscription(OccupancyGrid, "/shared_map", self.get_shared_map, 10)
+        map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.subscriber = self.create_subscription(OccupancyGrid, '/shared_map', self.get_shared_map, map_qos)
+        self.reference_subscription = self.create_subscription(
+            OccupancyGrid, '/reference_map', self.receive_reference_map, map_qos
+        )
         self.goal_pubs = {}  # Dictionary to store goal publishers for each robot(#Communicaiton)
 
         for robot_id in self.active_robots:
@@ -100,6 +121,10 @@ class ExplorationCoordinator(Node):
             map_frame = self.declare_parameter(
                 f'{robot_id}_map_frame', f'{robot_id}/map'
             ).value
+            self.local_map_subscriptions[robot_id] = self.create_subscription(
+                OccupancyGrid, f'/{robot_id}/map',
+                lambda msg, rid=robot_id: self.local_maps.__setitem__(rid, msg), map_qos,
+            )
             self.goal_status_subs[robot_id] = self.create_subscription(
                 String,
                 f'/{robot_id}/goal_status',
@@ -125,7 +150,31 @@ class ExplorationCoordinator(Node):
 
     def get_shared_map(self, msg: OccupancyGrid) -> None:
         """Cache the latest fused occupancy grid."""
+        if self.shared_map is None or (
+            msg.info.width, msg.info.height, msg.info.resolution, msg.info.origin
+        ) != (
+            self.shared_map.info.width, self.shared_map.info.height,
+            self.shared_map.info.resolution, self.shared_map.info.origin
+        ) or msg.data != self.shared_map.data:
+            self.map_revision += 1
         self.shared_map = msg
+
+    def receive_reference_map(self, grid: OccupancyGrid) -> None:
+        if (grid.header.frame_id == self.shared_frame and grid.info.resolution > 0
+                and grid.info.width > 0 and grid.info.height > 0
+                and len(grid.data) == grid.info.width * grid.info.height):
+            self.reference_map = grid
+
+    def save_experiment(self) -> None:
+        if self.metrics.coverage_records:
+            self.metrics.save_results(self.results_filename)
+        for robot_id, grid in self.local_maps.items():
+            self.metrics.save_map(f'{robot_id}_map', grid)
+        if self.shared_map is not None:
+            self.metrics.save_map('shared_map', self.shared_map)
+            if self.reference_map is not None:
+                self.metrics.save_map('reference_map', self.reference_map)
+                self.metrics.save_map_accuracy(self.shared_map, self.reference_map)
 
     def lookup_robot_pose(self, robot_id: str) -> PoseStamped:
         """Use TF to obtain the robot base pose in the shared map frame."""
@@ -153,32 +202,38 @@ class ExplorationCoordinator(Node):
     def get_goal_status(self, robot_id: str, goal_id: str, status: GoalStatus) -> None:
         """Apply reached, blocked or canceled feedback to the matching active goal."""
 
-        # Ignore feedback for goals that are no longer active.
         correlation = self.goal_correlations.get(robot_id)
-        active_goal_id = correlation[0] if correlation is not None else None
-        active_frontier_id = correlation[1] if correlation is not None else self.active_goals.get(robot_id)
-        if goal_id not in (active_goal_id, active_frontier_id):
+        if correlation is None or goal_id != correlation[0]:
             return
+
+        frontier_id = correlation[1]
+        self.goal_correlations.pop(robot_id)
+        if status == GoalStatus.BLOCKED:
+            pose = self.poses.get(robot_id)
+            point = pose.pose.position if pose is not None else None
+            self.blocked_goals[(robot_id, frontier_id)] = (self.map_revision, point)
 
         if robot_id in self.return_goals:
+            self.return_goals.remove(robot_id)
             if status == GoalStatus.REACHED:
-                self.return_goals.remove(robot_id)
-                self.blocked_return_goals.discard(robot_id)
-            elif status == GoalStatus.BLOCKED:
-                self.blocked_return_goals.add(robot_id)
-                self.return_goals.discard(robot_id)
-            elif status == GoalStatus.CANCELED:
-                self.blocked_return_goals.discard(robot_id)
-            self.goal_correlations.pop(robot_id, None)
+                self.home_robots.add(robot_id)
             return
 
-        # Release reached, blocked or canceled exploration goals.
-        if status in (GoalStatus.REACHED, GoalStatus.CANCELED, GoalStatus.BLOCKED):
-            if active_frontier_id is not None:
-                self.task_allocator.release_reservation(robot_id, active_frontier_id)
-            self.task_allocator.release_reservation(robot_id, goal_id)
-            self.active_goals[robot_id] = None
-            self.goal_correlations.pop(robot_id, None)
+        self.task_allocator.release_reservation(robot_id, frontier_id)
+        self.active_goals[robot_id] = None
+
+    def can_retry(self, robot_id: str, goal_id: str) -> bool:
+        """Retry a blocked goal after the map changes or the robot moves."""
+        blocked = self.blocked_goals.get((robot_id, goal_id))
+        if blocked is None or blocked[0] != self.map_revision:
+            return True
+        pose = self.poses.get(robot_id)
+        if pose is None:
+            return False
+        if blocked[1] is None:
+            return True
+        point = pose.pose.position
+        return hypot(point.x - blocked[1].x, point.y - blocked[1].y) >= self.shared_map.info.resolution
 
     def get_goal_status_message(self, robot_id: str, msg: String) -> None:
         """Parse a goal-status JSON message and apply it."""
@@ -199,25 +254,25 @@ class ExplorationCoordinator(Node):
         if isinstance(goal_id, str):
             self.get_goal_status(robot_id, goal_id, status)
 
-    def publish_goal(self, robot_id: str, goal_id: str, shared_pose: PoseStamped) -> None:
-        """Transform a shared-frame goal into the receiving robot's local map frame."""
-
-        #Publish the local pose using its header stamp as the goal correlation ID.
-        publisher = self.goal_pubs.get(robot_id) # find the correct pubisher
+    def publish_goal(self, robot_id: str, goal_id: str, shared_pose: PoseStamped) -> bool:
+        """Transform and publish a goal, using a unique stamp to identify it."""
+        publisher = self.goal_pubs.get(robot_id)
         if publisher is None:
-            return
+            return False
         try:
-            map_frame = getattr(self, f'{robot_id}_map_frame', f'{robot_id}/map')
-            local_pose = self.tf_buffer.transform(shared_pose, map_frame)
+            map_frame = getattr(self, f'{robot_id}_map_frame')
+            transform = self.tf_buffer.lookup_transform(map_frame, shared_pose.header.frame_id, Time())
+            local_pose = do_transform_pose_stamped(shared_pose, transform)
         except TransformException:
-            return
-        stamp = local_pose.header.stamp
-        stamp_id = f'{stamp.sec}.{stamp.nanosec:09d}'
-        if stamp_id == '0.000000000':
-            stamp_id = f'{self.get_clock().now().sec}.{self.get_clock().now().nanosec:09d}'
-            local_pose.header.stamp = self.get_clock().now().to_msg()
-        self.goal_correlations[robot_id] = (stamp_id, goal_id)
+            return False
+
+        stamp_ns = max(self.get_clock().now().nanoseconds, self.last_goal_stamp_ns + 1, 1)
+        stamp = Time(nanoseconds=stamp_ns).to_msg()
+        local_pose.header.stamp = stamp
         publisher.publish(local_pose)
+        self.last_goal_stamp_ns = stamp_ns
+        self.goal_correlations[robot_id] = (f'{stamp.sec}.{stamp.nanosec:09d}', goal_id)
+        return True
 
     def calculate_marginal_gain(
         self, candidate_goal: FrontierGoal | None, requesting_robot: str
@@ -286,6 +341,8 @@ class ExplorationCoordinator(Node):
 
         for robot_id, robot_pose in robot_poses.items():
             for goal in goals:
+                if not self.can_retry(robot_id, goal.frontier_id):
+                    continue
                 route = estimate_route(
                     self.shared_map,
                     robot_pose,
@@ -310,7 +367,7 @@ class ExplorationCoordinator(Node):
 
         # Find robot B and A
         robotB = next((robot_id for robot_id in self.active_robots if robot_id != requesting_robot),None)
-        if robotB is None:
+        if robotB is None or not self.can_retry(robotB, offered_goal.frontier_id):
             return
 
         #Estimate B's route and coverage gain for the peer.
@@ -330,7 +387,6 @@ class ExplorationCoordinator(Node):
         offered_gain_cells = self.calculate_marginal_gain(
             offered_goal, requesting_robot
         )
-        current_routeB = self.route_estimates.get((robotB, current_goalB)) if current_goalB is not None else None
         current_goal = next(
             (
                 goal for goal in self.frontier_goals
@@ -338,6 +394,10 @@ class ExplorationCoordinator(Node):
             ),
             None,
         )
+        current_routeB = estimate_route(
+            self.shared_map, robotB_pose, current_goal, self.nominal_speed_mps,
+            robot_radius_m=self.robot_radius_m,
+        ) if current_goal is not None and robotB_pose is not None else None
         current_gain_cells = (
             self.calculate_marginal_gain(current_goal, requesting_robot)
             if current_goal is not None
@@ -363,7 +423,12 @@ class ExplorationCoordinator(Node):
                 shared_pose.pose.position.x = offered_goal.position[0]
                 shared_pose.pose.position.y = offered_goal.position[1]
                 shared_pose.pose.orientation.w = 1.0
-                self.publish_goal(robotB, offered_goal.frontier_id, shared_pose)
+                if not self.publish_goal(robotB, offered_goal.frontier_id, shared_pose):
+                    self.active_goals[robotB] = current_goalB
+                    if current_goal is None:
+                        self.task_allocator.release_reservation(robotB, offered_goal.frontier_id)
+                    else:
+                        self.task_allocator.switch_reservation(robotB, current_goal)
 
     def return_to_start(self) -> None:
         """Send each active robot to its own measured starting pose."""
@@ -373,15 +438,36 @@ class ExplorationCoordinator(Node):
             starting_pose = self.starting_poses.get(robot_id)
             if starting_pose is None:
                 continue
-            if robot_id in self.return_goals:
+            goal_id = f'return_{robot_id}'
+            if robot_id in self.return_goals or robot_id in self.home_robots or not self.can_retry(robot_id, goal_id):
                 continue
-            return_pose = PoseStamped()
-            return_pose.header = starting_pose.header
-            return_pose.header.stamp = self.get_clock().now().to_msg()
-            return_pose.pose = starting_pose.pose
-            self.return_goals.add(robot_id)
-            self.blocked_return_goals.discard(robot_id)
-            self.publish_goal(robot_id, f'return_{robot_id}', return_pose)
+            if self.publish_goal(robot_id, goal_id, deepcopy(starting_pose)):
+                self.return_goals.add(robot_id)
+
+    def record_metrics(self):
+        for robot_id, pose in self.poses.items():
+            if pose is not None:
+                self.metrics.record_pose(robot_id, pose)
+
+        free_cells = sum(0 <= value < 50 for value in self.shared_map.data)
+        explored_area = free_cells * self.shared_map.info.resolution ** 2
+        if self.estimated_maze_area_m2 > 0:
+            self.metrics.record_coverage(min(100.0, 100.0 * explored_area / self.estimated_maze_area_m2))
+
+    def frontier_approach(self, frontier, has_clearance):
+        """Find a nearby free cell with enough clearance to approach a frontier."""
+        x, y = frontier
+        grid = self.shared_map
+        radius = ceil(self.robot_radius_m / grid.info.resolution) + 1
+        neighbors = []
+        for row in range(max(0, y - radius), min(grid.info.height, y + radius + 1)):
+            for col in range(max(0, x - radius), min(grid.info.width, x + radius + 1)):
+                if 0 <= grid.data[row * grid.info.width + col] < 50 and has_clearance((col, row)):
+                    neighbors.append(((col - x) ** 2 + (row - y) ** 2, col, row))
+        if not neighbors:
+            return None
+        _, col, row = min(neighbors)
+        return col, row
 
     def coordination_loop(self) -> None:
         """Run one serialized update of the exploration policy."""
@@ -392,19 +478,27 @@ class ExplorationCoordinator(Node):
         # Find the current poses of the robots.
         for robot_id in self.active_robots:
             pose = self.lookup_robot_pose(robot_id)
-            if pose is not None:
-                self.poses[robot_id] = pose
+            self.poses[robot_id] = pose
+
+        if any(self.poses[robot_id] is None for robot_id in self.active_robots):
+            return
+        self.record_metrics()
+        if self.returning_home:
+            self.return_to_start()
+            return
 
         # Refresh frontier detection.
         frontiers = self.frontier_detector.detect_frontiers(self.shared_map)
         groups = self.frontier_detector.group_frontiers(frontiers)
         representatives = self.frontier_detector.calculate_centers(groups)
         detected_goals = []
-        for x, y in representatives:
-            world_x, world_y = self.frontier_detector.grid_to_world(
-                self.shared_map, x, y
-            )
-            detected_goals.append((world_x, world_y))
+        has_clearance = footprint_check(self.shared_map, self.robot_radius_m)
+        for frontier in representatives:
+            approach = self.frontier_approach(frontier, has_clearance)
+            if approach is not None:
+                position = self.frontier_detector.grid_to_world(self.shared_map, *approach)
+                if position not in detected_goals:
+                    detected_goals.append(position)
         self.update_frontiers(detected_goals)
 
         # Release mapped or blocked goals and estimate route costs for available goals.
@@ -435,7 +529,9 @@ class ExplorationCoordinator(Node):
             shared_pose.pose.position.x = goal.position[0]
             shared_pose.pose.position.y = goal.position[1]
             shared_pose.pose.orientation.w = 1.0
-            self.publish_goal(robot_id, goal.frontier_id, shared_pose)
+            if not self.publish_goal(robot_id, goal.frontier_id, shared_pose):
+                self.task_allocator.release_reservation(robot_id, goal.frontier_id)
+                self.active_goals[robot_id] = None
 
         if self.help_enabled:
             for requesting_robot in sorted(self.active_robots):
@@ -455,26 +551,6 @@ class ExplorationCoordinator(Node):
                 if offered_goal is not None:
                     self.evaluate_help_request(requesting_robot, offered_goal)
 
-        # Record maps, trajectories and fixed-target experiment measurements.
-        if self.metrics is not None:
-            for robot_id, pose in self.poses.items():
-                if pose is not None:
-                    self.metrics.record_pose(robot_id, pose)
-
-            known_traversable = sum(
-                1 for value in self.shared_map.data
-                if 0 <= value < 50
-            )
-            known_nonoccupied = sum(
-                1 for value in self.shared_map.data
-                if value != -1
-            )
-            coverage = self.metrics.calculate_coverage(
-                known_traversable,
-                known_traversable + known_nonoccupied - known_traversable,
-            )
-            self.metrics.record_coverage(coverage)
-
         reachable_frontier_exists = bool(robot_goal_routes)
 
         # Return home when no reachable frontier or active exploration goal remains.
@@ -482,19 +558,9 @@ class ExplorationCoordinator(Node):
             self.active_goals.get(robot_id) is None
             for robot_id in self.active_robots
         )
-        if no_active_goals and not reachable_frontier_exists:
+        if no_active_goals and not reachable_frontier_exists and not self.frontier_goals:
+            self.returning_home = True
             self.return_to_start()
-
-        for robot_id in list(self.blocked_return_goals):
-            starting_pose = self.starting_poses.get(robot_id)
-            if starting_pose is not None:
-                retry_pose = PoseStamped()
-                retry_pose.header = starting_pose.header
-                retry_pose.header.stamp = self.get_clock().now().to_msg()
-                retry_pose.pose = starting_pose.pose
-                self.blocked_return_goals.discard(robot_id)
-                self.return_goals.add(robot_id)
-                self.publish_goal(robot_id, f'return_{robot_id}', retry_pose)
 
     def update_frontiers(self, detected_positions: list[tuple[float, float]]) -> None:
         """Create stable frontier IDs and track them across map updates."""
@@ -534,9 +600,14 @@ def main(args=None):
 
     try:
         rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
     finally:
-        node.destroy_node()
-        rclpy.shutdown()
+        try:
+            node.save_experiment()
+        finally:
+            node.destroy_node()
+            rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
