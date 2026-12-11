@@ -147,6 +147,57 @@ private:
     return {position.x, position.y, robot.start.yaw + yaw};
   }
 
+  static constexpr int8_t kOccupiedThreshold = 50;
+
+  static void remove_lone_occupied_cells(Grid & grid)
+  {
+    const uint32_t width = grid.info.width;
+    const uint32_t height = grid.info.height;
+    const std::vector<int8_t> source = grid.data;
+
+    for (uint32_t row = 0; row < height; ++row) {
+      for (uint32_t col = 0; col < width; ++col) {
+        const std::size_t idx = static_cast<std::size_t>(row) * width + col;
+        if (source[idx] < kOccupiedThreshold) {
+          continue;
+        }
+
+        bool has_occupied_neighbor = false;
+        int free_neighbors = 0;
+        int unknown_neighbors = 0;
+        for (int dy = -1; dy <= 1 && !has_occupied_neighbor; ++dy) {
+          const int64_t ny = static_cast<int64_t>(row) + dy;
+          if (ny < 0 || ny >= height) {
+            continue;
+          }
+          for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+              continue;
+            }
+            const int64_t nx = static_cast<int64_t>(col) + dx;
+            if (nx < 0 || nx >= width) {
+              continue;
+            }
+            const int8_t neighbor = source[static_cast<std::size_t>(ny) * width + nx];
+            if (neighbor >= kOccupiedThreshold) {
+              has_occupied_neighbor = true;
+              break;
+            }
+            if (neighbor >= 0) {
+              ++free_neighbors;
+            } else {
+              ++unknown_neighbors;
+            }
+          }
+        }
+
+        if (!has_occupied_neighbor) {
+          grid.data[idx] = (free_neighbors > 0 && free_neighbors >= unknown_neighbors) ? 0 : -1;
+        }
+      }
+    }
+  }
+
   void merge_maps()
   {
     const double infinity = std::numeric_limits<double>::infinity();
@@ -215,6 +266,7 @@ private:
         }
       }
     }
+    remove_lone_occupied_cells(shared);
     publish_shared_map(shared);
   }
 
