@@ -77,7 +77,11 @@ def estimate_routes(grid: OccupancyGrid, robot_pose: PoseStamped, goals: list[Fr
         # Keep the directed A* search for a single destination
         target = next(iter(targets))
         route = _find_cells(grid, start, target, has_clearance=has_clearance)
-        reached = [(target, len(route) - 1)] if route else []
+        route_cells = sum(
+            hypot(b[0] - a[0], b[1] - a[1])
+            for a, b in zip(route, route[1:])
+        )
+        reached = [(target, route_cells)] if route else []
     else:
         # Equal-cost grid steps let one breadth-first search serve every destination
         reached = []

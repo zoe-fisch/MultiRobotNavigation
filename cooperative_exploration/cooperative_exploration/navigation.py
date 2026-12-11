@@ -46,8 +46,61 @@ def footprint_check(grid, robot_radius_m):
     return has_clearance
 
 
+def _bresenham_line_of_sight_check(start, target, is_free):
+    """Check whether every cell crossed between two cell centers is free."""
+    x, y = start
+    target_x, target_y = target
+    dx = abs(target_x - x)
+    dy = abs(target_y - y)
+    step_x = 1 if target_x > x else -1
+    step_y = 1 if target_y > y else -1
+
+    crossed_x = crossed_y = 0
+    while (x, y) != target:
+        next_x = (2 * crossed_x + 1) * dy
+        next_y = (2 * crossed_y + 1) * dx
+        if next_x < next_y:
+            x += step_x
+            crossed_x += 1
+        elif next_y < next_x:
+            y += step_y
+            crossed_y += 1
+        else:
+            # Check both adjacent cells when crossing a grid corner.
+            if not is_free((x + step_x, y)) or not is_free((x, y + step_y)):
+                return False
+            x += step_x
+            y += step_y
+            crossed_x += 1
+            crossed_y += 1
+
+        if not is_free((x, y)):
+            return False
+
+    return True
+
+
+def _string_pull(route, is_free):
+    """Shorten a grid path by skipping intermediate cells with clear line of sight."""
+    if len(route) <= 2:
+        return route
+
+    res = [route[0]]
+    anchor = 0
+    while anchor < len(route) - 1:
+        next_index = anchor + 1
+        for candidate in range(len(route) - 1, anchor + 1, -1):
+            if _bresenham_line_of_sight_check(route[anchor], route[candidate], is_free):
+                next_index = candidate
+                break
+        res.append(route[next_index])
+        anchor = next_index
+
+    return res
+
+
 def _find_cells(grid, start, target, *, has_clearance=None):
-    """Find a four-connected A* route through known free cells."""
+    """Find a string-pulled A* route through known free cells."""
     width = grid.info.width
     height = grid.info.height
 
@@ -75,7 +128,7 @@ def _find_cells(grid, start, target, *, has_clearance=None):
             while cell is not None:
                 route.append(cell)
                 cell = parents[cell]
-            return route[::-1]
+            return _string_pull(route[::-1], is_free)
 
         x, y = cell
         for neighbor in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
@@ -196,7 +249,7 @@ class RobotNavigation(Node):
         if not route:
             return path
 
-        # Use cell centers to keep each segment aligned with the grid.
+        # Convert the string-pulled cell centers into waypoints in the grid frame.
         for col, row in route:
             waypoint = PoseStamped()
             waypoint.header = path.header
