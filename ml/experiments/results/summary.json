@@ -1,0 +1,18 @@
+{
+  "closest_frontier": {
+    "runs": 9,
+    "successful_runs": 9,
+    "unsuccessful_runs": 0,
+    "average_coverage": 1.0,
+    "average_travel_cost": 11.484199636767396,
+    "average_completion_time": 4.0
+  },
+  "q_learning": {
+    "runs": 9,
+    "successful_runs": 9,
+    "unsuccessful_runs": 0,
+    "average_coverage": 1.0,
+    "average_travel_cost": 15.290811641425936,
+    "average_completion_time": 4.0
+  }
+}
